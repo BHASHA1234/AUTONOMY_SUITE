@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Ping1D Bucket Depth Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body {
+      font-family: Arial;
+      margin: 20px;
+    }
+
+    canvas {
+      max-width: 1000px;
+      margin-top: 20px;
+    }
+
+    .box {
+      margin: 10px 0;
+      padding: 10px;
+      background: #f4f4f4;
+      width: 600px;
+    }
+  </style>
+</head>
+
+<body>
+
+<h2>Ping1D Depth Viewer</h2>
+
+<button onclick="load()">Load Depths</button>
+
+<div class="box" id="stats"></div>
+
+<canvas id="line"></canvas>
+<canvas id="hist"></canvas>
+
+<script>
+let lineChart, histChart;
+
+function histogram(data, bins=40) {
+  const min = Math.min(...data);
+  const max = Math.max(...data);
+  const step = (max-min)/bins;
+
+  const counts = new Array(bins).fill(0);
+  const labels = [];
+
+  for (let i=0;i<bins;i++)
+    labels.push((min + i*step).toFixed(2));
+
+  data.forEach(v=>{
+    let b = Math.floor((v-min)/step);
+    if (b>=0 && b<bins) counts[b]++;
+  });
+
+  return {labels, counts};
+}
+
+async function load() {
+  const r = await fetch("http://localhost:8000/bucket/depths");
+  const j = await r.json();
+
+  // basic filtering: keep 0.1m - 3m (bucket range)
+  const depths = j.depths.filter(d => d>0.1 && d<3.0);
+
+  const avg = depths.reduce((a,b)=>a+b,0)/depths.length;
+
+  document.getElementById("stats").innerHTML = `
+Samples (raw): ${j.count}<br>
+Samples (filtered): ${depths.length}<br>
+Min: ${Math.min(...depths).toFixed(3)} m<br>
+Max: ${Math.max(...depths).toFixed(3)} m<br>
+Avg depth: ${avg.toFixed(3)} m
+`;
+
+  // Line plot
+  if (lineChart) lineChart.destroy();
+
+  lineChart = new Chart(document.getElementById("line"), {
+    type: 'line',
+    data: {
+      labels: depths.map((_,i)=>i),
+      datasets: [{
+        label: "Depth (m)",
+        data: depths,
+        borderWidth: 1,
+        pointRadius: 0
+      }]
+    },
+    options: {
+      responsive:true,
+      plugins:{legend:{display:false}},
+      scales:{
+        x:{display:false},
+        y:{title:{display:true,text:"meters"}}
+      }
+    }
+  });
+
+  // Histogram
+  const h = histogram(depths,40);
+
+  if (histChart) histChart.destroy();
+
+  histChart = new Chart(document.getElementById("hist"), {
+    type: 'bar',
+    data: {
+      labels: h.labels,
+      datasets: [{
+        label:"Count",
+        data:h.counts
+      }]
+    },
+    options:{
+      plugins:{legend:{display:false}},
+      scales:{
+        x:{display:false},
+        y:{title:{display:true,text:"samples"}}
+      }
+    }
+  });
+}
+</script>
+
+</body>
+</html>

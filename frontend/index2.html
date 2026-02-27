@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>USV Bathymetric Survey</title>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet"
+        href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- Heatmap -->
+  <script src="https://unpkg.com/leaflet.heat/dist/leaflet-heat.js"></script>
+
+  <!-- Leaflet Draw -->
+  <link rel="stylesheet"
+        href="https://unpkg.com/leaflet-draw/dist/leaflet.draw.css"/>
+  <script src="https://unpkg.com/leaflet-draw/dist/leaflet.draw.js"></script>
+
+  <style>
+    body { margin: 0; font-family: sans-serif; }
+    #map { height: 100vh; }
+
+    .panel {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: white;
+      padding: 10px;
+      z-index: 1000;
+      width: 260px;
+      box-shadow: 0 0 5px rgba(0,0,0,0.3);
+      font-size: 13px;
+    }
+
+    .panel button {
+      width: 100%;
+      margin-bottom: 6px;
+    }
+
+    #stats {
+      margin-top: 6px;
+      font-size: 12px;
+    }
+
+    #chart {
+      width: 240px;
+      height: 80px;
+      border: 1px solid #ccc;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+
+<body>
+
+<div id="map"></div>
+
+<div class="panel">
+  <select id="sensorSelect">
+    <option value="">Select Sensor</option>
+    <option value="gps">GPS</option>
+    <option value="sonar">Sonar</option>
+    <option value="fused">GPS + Sonar (Fused)</option>
+  </select>
+  <button onclick="loadBoundary()">1 Show Boundary</button>
+  <button onclick="enableBoundaryEdit()"> Edit Boundary</button>
+  <button onclick="saveEditedBoundary()"> Save Boundary</button>
+  <button onclick="loadSensorData()"> Load Sensor Data</button>
+  <hr>
+  <button onclick="showPath()">2 Show Path</button>
+  <button onclick="startSurvey()">3 Start Survey</button>
+  <button onclick="showVolume()">4 Show Volume</button>
+
+  <hr>
+  <b>Bucket / Ping1D</b>
+  <button onclick="loadBucket()"> Load Bucket Depths</button>
+
+  <div id="stats"></div>
+  <canvas id="chart"></canvas>
+</div>
+<div class="table-panel" id="dataPanel" style="display:none;">
+  <b>Fused Sensor Data</b>
+  <table id="dataTable">
+    <thead>
+      <tr>
+        <th>Time (s)</th>
+        <th>Latitude</th>
+        <th>Longitude</th>
+        <th>Depth (m)</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</div>
+
+<script>
+// ---------------- MAP ----------------
+const map = L.map('map').setView([28.5535, 77.1926], 18);
+
+L.tileLayer(
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom: 19 }
+).addTo(map);
+
+// ---------------- LAYERS ----------------
+let boundaryLayer = null;
+let pathLayer = null;
+let heatLayer = null;
+let livePoint = null;
+
+const editableLayers = new L.FeatureGroup();
+map.addLayer(editableLayers);
+
+const drawControl = new L.Control.Draw({
+  draw: {
+    polygon: true,
+    polyline: false,
+    rectangle: false,
+    circle: false,
+    marker: false
+  },
+  edit: {
+    featureGroup: editableLayers
+  }
+});
+// ---------------- SENSOR DATA TABLE ----------------
+function populateTable(data) {
+  const panel = document.getElementById("dataPanel");
+  const tbody = document.querySelector("#dataTable tbody");
+
+  tbody.innerHTML = "";
+  panel.style.display = "block";
+
+  data.slice(0, 300).forEach(p => {
+    const row = document.createElement("tr");
+    row.innerHTML = `
+      <td>${p.t.toFixed(2)}</td>
+      <td>${p.lat.toFixed(6)}</td>
+      <td>${p.lon.toFixed(6)}</td>
+      <td>${p.depth.toFixed(2)}</td>
+    `;
+    tbody.appendChild(row);
+  });
+}
+
+// ---------------- LOAD SENSOR DATA ----------------
+function loadSensorData() {
+  const sensor = document.getElementById("sensorSelect").value;
+
+  if (!sensor) {
+    alert("Select a sensor first");
+    return;
+  }
+
+  let url = "";
+
+  if (sensor === "gps") url = "/gps/log";
+  if (sensor === "sonar") url = "/bucket/depths";
+  if (sensor === "fused") url = "/survey/fused";
+
+  fetch(`http://127.0.0.1:8000${url}`)
+    .then(r => r.json())
+    .then(data => {
+      if (!data || data.length === 0) {
+        alert("No data available");
+        return;
+      }
+      populateTable(data);
+    });
+}
+
+// ================= BOUNDARY =================
+
+function loadBoundary() {
+  fetch("http://127.0.0.1:8000/boundary")
+    .then(r => r.json())
+    .then(geojson => {
+
+      if (boundaryLayer) map.removeLayer(boundaryLayer);
+      editableLayers.clearLayers();
+
+      boundaryLayer = L.geoJSON(geojson,{
+        style:{color:'cyan',weight:3,fillOpacity:0.05}
+      }).addTo(map);
+
+      map.fitBounds(boundaryLayer.getBounds());
+    });
+}
+
+function enableBoundaryEdit() {
+  map.addControl(drawControl);
+}
+
+map.on(L.Draw.Event.CREATED, e=>{
+  editableLayers.clearLayers();
+  editableLayers.addLayer(e.layer);
+});
+
+function saveEditedBoundary() {
+
+  const geo = editableLayers.toGeoJSON();
+  if (!geo.features.length) return alert("Draw boundary");
+
+  const coords = geo.features[0].geometry.coordinates[0]
+    .map(c=>({lat:c[1],lon:c[0]}));
+
+  fetch("http://127.0.0.1:8000/boundary/save",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(coords)
+  }).then(()=>{
+    map.removeControl(drawControl);
+    loadBoundary();
+  });
+}
+
+// ================= PATH =================
+
+function showPath() {
+  fetch("http://127.0.0.1:8000/survey/path")
+    .then(r=>r.json())
+    .then(points=>{
+      if(pathLayer) map.removeLayer(pathLayer);
+      pathLayer=L.polyline(points.map(p=>[p.lat,p.lon]),
+        {color:'yellow'}).addTo(map);
+    });
+}
+
+// ================= SURVEY =================
+
+function startSurvey() {
+
+  fetch("http://127.0.0.1:8000/survey/run",{method:"POST"})
+    .then(()=>fetch("http://127.0.0.1:8000/survey/data"))
+    .then(r=>r.json())
+    .then(points=>{
+
+      if(!points.length) return alert("No data");
+
+      if(heatLayer) map.removeLayer(heatLayer);
+      if(livePoint) map.removeLayer(livePoint);
+
+      heatLayer=L.heatLayer([],{
+        radius:25,blur:20
+      }).addTo(map);
+
+      let i=0, heat=[];
+
+      const timer=setInterval(()=>{
+        if(i>=points.length){clearInterval(timer);return;}
+        const p=points[i];
+        heat.push([p.lat,p.lon,p.depth/5]);
+        heatLayer.setLatLngs(heat);
+
+        if(livePoint) map.removeLayer(livePoint);
+        livePoint=L.circleMarker([p.lat,p.lon],
+          {radius:5,color:'red'}).addTo(map);
+
+        i++;
+      },200);
+    });
+}
+
+function showVolume() {
+  fetch("http://127.0.0.1:8000/survey/volume")
+    .then(r => r.json())
+    .then(v => {
+      if (!v.volume_m3) {
+        alert("Volume not ready yet");
+        return;
+      }
+
+      alert(
+        `Pond Volume:\n${v.volume_m3.toFixed(2)} m³\n${v.volume_liters.toFixed(0)} liters`
+      );
+    });
+}
+
+
+// ================= BUCKET =================
+
+function loadBucket(){
+
+  fetch("http://127.0.0.1:8000/bucket/depths")
+    .then(r=>r.json())
+    .then(d=>{
+
+      document.getElementById("stats").innerHTML=
+        `Samples: ${d.count}<br>
+         Min: ${d.min.toFixed(2)} m<br>
+         Max: ${d.max.toFixed(2)} m<br>
+         Avg: ${d.avg.toFixed(2)} m`;
+
+      drawChart(d.depths);
+    });
+}
+
+// Simple depth chart
+function drawChart(arr){
+
+  const c=document.getElementById("chart");
+  c.width=240; c.height=80;
+  const ctx=c.getContext("2d");
+
+  ctx.clearRect(0,0,240,80);
+
+  const max=Math.max(...arr);
+  const min=Math.min(...arr);
+
+  ctx.beginPath();
+  arr.forEach((v,i)=>{
+    const x=i/arr.length*240;
+    const y=80-(v-min)/(max-min)*70;
+    if(i===0) ctx.moveTo(x,y);
+    else ctx.lineTo(x,y);
+  });
+
+  ctx.strokeStyle="blue";
+  ctx.stroke();
+}
+
+</script>
+</body>
+</html>

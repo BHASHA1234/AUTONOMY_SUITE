@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>USV Bathymetric Survey</title>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet"
+        href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- Heatmap -->
+  <script src="https://unpkg.com/leaflet.heat/dist/leaflet-heat.js"></script>
+
+  <!-- Leaflet Draw -->
+  <link rel="stylesheet"
+        href="https://unpkg.com/leaflet-draw/dist/leaflet.draw.css"/>
+  <script src="https://unpkg.com/leaflet-draw/dist/leaflet.draw.js"></script>
+
+  <style>
+    body { margin: 0; font-family: sans-serif; }
+    #map { height: 100vh; }
+
+    .panel {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: white;
+      padding: 10px;
+      z-index: 1000;
+      width: 220px;
+      box-shadow: 0 0 5px rgba(0,0,0,0.3);
+    }
+
+    .panel button {
+      width: 100%;
+      margin-bottom: 6px;
+    }
+  </style>
+</head>
+
+<body>
+
+<div id="map"></div>
+
+<div class="panel">
+  <button onclick="loadBoundary()">Show Boundary</button>
+  <button onclick="enableBoundaryEdit()"> Edit Boundary</button>
+  <button onclick="saveEditedBoundary()"> Save Boundary</button>
+  <hr>
+  <button onclick="showPath()"> Show Path</button>
+  <button onclick="startSurvey()"> Start Survey</button>
+  <button onclick="showVolume()"> Show Volume</button>
+  
+
+</div>
+<div class="panel" style="top: 250px; max-height: 300px; overflow-y: auto;">
+  <b> Boundary Points (Lat, Lon)</b>
+  <pre id="coordBox" style="font-size:12px; white-space: pre-wrap;"></pre>
+</div>
+
+<script>
+// ---------------- MAP ----------------
+const map = L.map('map').setView([28.5535, 77.1926], 18);
+
+// Satellite imagery
+L.tileLayer(
+  'https://server.arcgisonline.com/ArcGIS/rest/services/' +
+  'World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom: 19 }
+).addTo(map);
+
+// ---------------- LAYERS ----------------
+let boundaryLayer = null;
+let pathLayer = null;
+let heatLayer = null;
+let livePoint = null;
+
+// Editable boundary
+const editableLayers = new L.FeatureGroup();
+map.addLayer(editableLayers);
+
+// Draw controls
+const drawControl = new L.Control.Draw({
+  draw: {
+    polygon: true,
+    polyline: false,
+    rectangle: false,
+    circle: false,
+    marker: false
+  },
+  edit: {
+    featureGroup: editableLayers
+  }
+});
+
+// ---------------- PHASE 1: LOAD BOUNDARY ----------------
+function loadBoundary() {
+  if (heatLayer) {
+     map.removeLayer(heatLayer);
+      heatLayer = null;
+  } 
+  fetch("http://127.0.0.1:8000/boundary")
+    .then(r => r.json())
+    .then(geojson => {
+
+      if (boundaryLayer) map.removeLayer(boundaryLayer);
+      editableLayers.clearLayers();
+
+      boundaryLayer = L.geoJSON(geojson, {
+        style: {
+          color: 'cyan',
+          weight: 3,
+          fillOpacity: 0.05
+        }
+      }).addTo(map);
+
+      map.fitBounds(boundaryLayer.getBounds());
+    });
+}
+
+// ---------------- PHASE 1B: EDIT BOUNDARY ----------------
+function enableBoundaryEdit() {
+  map.addControl(drawControl);
+  alert("Draw a new boundary polygon on the map");
+}
+
+
+map.on(L.Draw.Event.CREATED, function (e) {
+  editableLayers.clearLayers();
+  editableLayers.addLayer(e.layer);
+
+  const latlngs = e.layer.getLatLngs()[0];
+
+  let text = "";
+  latlngs.forEach((p, i) => {
+    text += `${i + 1}. lat: ${p.lat.toFixed(7)}, lon: ${p.lng.toFixed(7)}\n`;
+  });
+
+  // Show on UI
+  document.getElementById("coordBox").textContent = text;
+
+  // Print in browser console
+  console.log("Boundary Points:", latlngs);
+});
+
+// ---------------- SAVE EDITED BOUNDARY ----------------
+function saveEditedBoundary() {
+  const geo = editableLayers.toGeoJSON();
+
+  if (geo.features.length === 0) {
+    alert("No boundary drawn");
+    return;
+  }
+
+  const coords = geo.features[0].geometry.coordinates[0]
+  .map((c, i) => {
+    console.log(`Saving boundary point ${i+1}: lat=${c[1]}, lon=${c[0]}`);
+    return { lat: c[1], lon: c[0] };
+  });
+
+  fetch("http://127.0.0.1:8000/boundary/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(coords)
+  })
+  .then(r => r.json())
+  .then(() => {
+    alert("Boundary saved");
+    map.removeControl(drawControl);
+    loadBoundary();
+  });
+}
+
+// ---------------- PHASE 2: SHOW PATH ----------------
+function showPath() {
+  fetch("http://127.0.0.1:8000/survey/path")
+    .then(r => r.json())
+    .then(points => {
+
+      if (pathLayer) map.removeLayer(pathLayer);
+
+      const latlngs = points.map(p => [p.lat, p.lon]);
+
+      pathLayer = L.polyline(latlngs, {
+        color: 'yellow',
+        weight: 2
+      }).addTo(map);
+    });
+}
+
+// ---------------- PHASE 3: RUN SURVEY ----------------
+
+function startSurvey() {
+
+  fetch("http://127.0.0.1:8000/survey/run", { method: "POST" })
+    .then(() => fetch("http://127.0.0.1:8000/survey/data"))
+    .then(r => r.json())
+    .then(points => {
+
+      if (!points || points.length === 0) {
+        alert("No survey data generated");
+        return;
+      }
+
+      // CLEAR OLD LAYERS
+      if (heatLayer) map.removeLayer(heatLayer);
+      if (livePoint) map.removeLayer(livePoint);
+
+      // FIT MAP TO SURVEY EXTENT
+      const bounds = L.latLngBounds(points.map(p => [p.lat, p.lon]));
+      map.fitBounds(bounds);
+
+      heatLayer = L.heatLayer([], {
+        radius: 30,
+        blur: 20,
+        maxZoom: 19
+      }).addTo(map);
+
+      let i = 0;
+      let heatData = [];
+
+      const timer = setInterval(() => {
+        if (i >= points.length) {
+          clearInterval(timer);
+          return;
+        }
+
+        const p = points[i];
+
+        // NORMALIZE DEPTH (critical)
+        const intensity = Math.min(Math.max(p.depth / 10.0, 0.1), 1.0);
+
+        heatData.push([p.lat, p.lon, intensity]);
+        heatLayer.setLatLngs(heatData);
+
+        //  LIVE POSITION MARKER
+        if (livePoint) map.removeLayer(livePoint);
+        livePoint = L.circleMarker([p.lat, p.lon], {
+          radius: 6,
+          color: 'red',
+          fillOpacity: 1
+        }).addTo(map);
+
+        i++;
+      }, 300);
+    })
+    .catch(err => {
+      console.error(err);
+      alert("Survey failed — check backend logs");
+    });
+}
+function showVolume() {
+  fetch("http://127.0.0.1:8000/survey/volume")
+    .then(r => r.json())
+    .then(v => {
+      alert(
+        `Pond Volume:\n${v.volume_m3.toFixed(2)} m³\n${v.volume_liters.toFixed(0)} liters`
+      );
+    });
+}
+
+</script>
+
+</body>
+</html>
